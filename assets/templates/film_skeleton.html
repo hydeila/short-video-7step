@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>FILM</title>
+<!--
+  film_skeleton.html — minimal deterministic render page for short-video-7step.
+  Copy to <proj>/film/film.html. Needs next to it:
+    ./timeline.json          (produced by scripts/timeline.py; see sample keys below)
+    ./lib/three.module.js, ./lib/GLTFLoader.js, ./lib/BufferGeometryUtils.js
+    ./utils/BufferGeometryUtils.js   (GLTFLoader imports it; without it page hangs on 404)
+    ../assets/fonts/{NotoSansSC-VF.ttf, BarlowCondensed-ExtraBoldItalic.ttf} (optional but recommended)
+  timeline.json keys used: {fps, total, frames, cuts[], lines:[{text, vs, ve, rows:[[[txt,hl]...]]}]}
+  Serve the workspace over HTTP (python -m http.server 8899 --bind 127.0.0.1), then:
+    FILM_URL=http://127.0.0.1:8899/<proj>/film/film.html node film_shot.js still out.png <t> 1080 1920
+    FILM_URL=... node film_shot.js seq frames/seq 0 <frames> 95 1080 1920
+  Debug: ?t=<sec> static frame; ?only=modelKey to load a subset of FILES.
+-->
+<style>
+@font-face { font-family:'Barlow'; src:url('../assets/fonts/BarlowCondensed-ExtraBoldItalic.ttf'); font-weight:900; font-style:italic; }
+@font-face { font-family:'NotoSC'; src:url('../assets/fonts/NotoSansSC-VF.ttf'); font-weight:100 900; font-style:normal; }
+* { box-sizing:border-box; }
+html, body { margin:0; padding:0; width:1080px; height:1920px; overflow:hidden; background:#050507; }
+#stage { position:relative; width:1080px; height:1920px; overflow:hidden; color:#fff; font-family:'NotoSC','Microsoft YaHei',sans-serif; }
+#bg { position:absolute; inset:0;
+  background:
+    radial-gradient(90% 46% at 62% 62%, rgba(255,112,20,.20), rgba(255,112,20,.05) 46%, rgba(255,112,20,0) 72%),
+    radial-gradient(70% 40% at 18% 82%, rgba(255,96,10,.10), rgba(255,96,10,0) 70%),
+    linear-gradient(180deg, #07070a 0%, #0a0808 34%, #120b08 58%, #070607 100%); }
+#gl { position:absolute; left:0; top:0; width:1080px; height:1920px; display:block; }
+#shade { position:absolute; left:0; top:0; width:1080px; height:1020px; pointer-events:none; opacity:.85;
+  background:linear-gradient(180deg, rgba(5,5,7,.97) 0%, rgba(5,5,7,.94) 34%, rgba(5,5,7,.80) 62%, rgba(5,5,7,.36) 86%, rgba(5,5,7,0) 100%); }
+#grain { position:absolute; inset:0; pointer-events:none; opacity:.05; mix-blend-mode:overlay;
+  background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='128' height='128'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>"); }
+#flash { position:absolute; inset:0; background:#fff; opacity:0; pointer-events:none; }
+#fade { position:absolute; inset:0; background:#000; opacity:0; pointer-events:none; }
+#boot { position:absolute; inset:0; z-index:50; background:#050507; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:16px;
+  color:#c9c9d5; font:700 36px/1.4 'NotoSC',sans-serif; }
+#boot.hide { display:none; }
+#boot small { font:500 24px/1.4 'NotoSC',sans-serif; color:#777786; }
+
+/* ---------- shots & demo typography ---------- */
+.shot { position:absolute; inset:0; visibility:hidden; }
+.shot.active { visibility:visible; }
+.kick { position:absolute; left:64px; top:104px; display:flex; align-items:center; gap:14px; font:800 32px/1 'NotoSC',sans-serif; letter-spacing:.08em; color:#ffb37a; white-space:nowrap; }
+.kick i { display:inline-block; width:34px; height:6px; border-radius:3px; background:#ff7a1a; }
+.big { position:absolute; left:60px; top:196px; font:900 176px/1.04 'NotoSC',sans-serif; white-space:nowrap; text-shadow:0 12px 50px rgba(0,0,0,.5); }
+.big .o { color:#ff7a1a; }
+.sub { position:absolute; left:66px; top:420px; font:700 44px/1.3 'NotoSC',sans-serif; color:#b9b9c6; white-space:nowrap; }
+.chips { position:absolute; left:60px; top:1320px; display:flex; gap:14px; }
+.chip { padding:16px 26px; border-radius:16px; background:rgba(255,255,255,.07); border:1px solid rgba(255,255,255,.14); font:700 30px/1 'NotoSC',sans-serif; color:#d8d8e2; white-space:nowrap; }
+.chip b { color:#ff8a33; font-weight:900; margin-left:8px; }
+
+/* ---------- subtitles ---------- */
+#subs { position:absolute; left:0; right:0; bottom:218px; height:0; }
+.subline { position:absolute; left:0; right:0; bottom:0; text-align:center; opacity:0; }
+.subrow { margin-top:10px; line-height:1; }
+.subrow:first-child { margin-top:0; }
+.subbg { display:inline-block; padding:8px 24px 10px; border-radius:16px; background:rgba(5,5,8,.80);
+  font:800 50px/1.32 'NotoSC',sans-serif; color:#fff; letter-spacing:.01em; text-shadow:0 2px 0 rgba(0,0,0,.6); }
+.subbg .hl { color:#ff8a33; }
+</style>
+<script type="importmap">{ "imports": { "three": "./lib/three.module.js" } }</script>
+</head>
+<body>
+<div id="stage">
+  <div id="bg"></div>
+  <canvas id="gl" width="1080" height="1920"></canvas>
+  <div id="shade"></div>
+  <div id="grain"></div>
+  <div id="flash"></div>
+
+  <div id="ui">
+    <!-- one <section class="shot" data-s="i"> per cut; add/remove as needed -->
+    <section class="shot" data-s="0">
+      <div class="kick will" data-in="0.12" data-dy="16"><i></i>TOPIC · 30 秒看懂</div>
+      <div class="big will" data-in="0.30" data-dy="56" data-dur="0.5">拆开看</div>
+      <div class="sub will" data-in="0.52" data-dy="20">第一镜副标题 · 用一句话抛出钩子</div>
+      <div class="chips">
+        <div class="chip will" data-in="0.78" data-dy="24" data-sc="0.82" data-ease="back">① 元素<b>100</b></div>
+        <div class="chip will" data-in="0.90" data-dy="24" data-sc="0.82" data-ease="back">② 元素<b>200</b></div>
+        <div class="chip will" data-in="1.02" data-dy="24" data-sc="0.82" data-ease="back">③ 元素<b>300</b></div>
+      </div>
+    </section>
+    <section class="shot" data-s="1">
+      <div class="kick will" data-in="1.12" data-dy="16"><i></i>① ITEM ONE</div>
+      <div class="big will" data-in="1.24" data-dy="56" data-dur="0.5">下一页 <span class="o">420</span></div>
+      <div class="sub will" data-in="1.40" data-dy="20">第二镜 · 用旧值 → 新值讲清变化</div>
+    </section>
+  </div>
+
+  <div id="subs"></div>
+  <div id="fade"></div>
+  <div id="boot"><div>正在加载 3D 模型…</div><small>film_skeleton</small></div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from './lib/GLTFLoader.js';
+
+/* ================= host config ================= */
+const W = 1080, H = 1920, FPS = 30;
+// Put your GLBs here. Leave empty to render a procedural placeholder (smoke test).
+const FILES = {
+  // hero: '../models/hero/HERO.glb',
+};
+const CAM_DEFAULT = { az: 25, el: 8, dist: 8.4, tx: 0, ty: -0.05, tz: 0.0, fov: 30, shift: 180 };
+// Optional per-shot camera: (lt, D) => same object, or { ortho: true } for a flat stage.
+const CAM = null; // e.g. [ (lt,D)=>({...CAM_DEFAULT, az: 20+14*lt/D}), ... ]
+
+/* ================= utils ================= */
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const mix = (a, b, e) => a + (b - a) * e;
+const ease = {
+  out: p => 1 - Math.pow(1 - p, 3), out4: p => 1 - Math.pow(1 - p, 4), out5: p => 1 - Math.pow(1 - p, 5),
+  inout: p => p < .5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2, in: p => p * p * p,
+  back: p => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(p - 1, 3) + c1 * Math.pow(p - 1, 2); },
+  lin: p => p,
+};
+const ramp = (t, a, d, e = 'out') => ease[e](clamp((t - a) / d));
+
+/* ================= timeline ================= */
+const TL = await (await fetch('./timeline.json')).json();
+const CUTS = TL.cuts, TOTAL = TL.total;
+
+/* ================= three.js base ================= */
+const canvas = document.getElementById('gl');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(1); renderer.setSize(W, H, false);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.06;
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+const MAX_ANISO = renderer.capabilities.getMaxAnisotropy();
+
+const scene = new THREE.Scene();
+const FOG_MAIN = new THREE.Fog(0x08080a, 7.5, 30);   // use only on shots with the big model; set null elsewhere
+scene.fog = FOG_MAIN;
+const camPersp = new THREE.PerspectiveCamera(30, W / H, 0.05, 200);
+const camOrtho = new THREE.OrthographicCamera(-5.4, 5.4, 9.6, -9.6, 0.1, 100);
+camOrtho.position.set(0, 0, 30); camOrtho.lookAt(0, 0, 0); camOrtho.updateProjectionMatrix();
+const cam = { active: camPersp };
+
+/* procedural studio env (softboxes + warm / cool strips) */
+(function buildEnv() {
+  const c = document.createElement('canvas'); c.width = 1024; c.height = 512;
+  const g = c.getContext('2d');
+  const grd = g.createLinearGradient(0, 0, 0, 512);
+  grd.addColorStop(0, '#59607a'); grd.addColorStop(.30, '#262a36'); grd.addColorStop(.46, '#14161c'); grd.addColorStop(.5, '#0b0c10'); grd.addColorStop(1, '#050506');
+  g.fillStyle = grd; g.fillRect(0, 0, 1024, 512);
+  g.filter = 'blur(10px)';
+  g.fillStyle = 'rgba(255,248,238,.98)'; g.fillRect(70, 34, 520, 62); g.fillRect(630, 44, 300, 42);
+  g.fillStyle = 'rgba(255,140,50,.78)'; g.fillRect(10, 190, 150, 88); g.fillRect(892, 200, 120, 62);
+  g.fillStyle = 'rgba(140,195,255,.72)'; g.fillRect(230, 206, 210, 52); g.fillRect(700, 208, 170, 54);
+  g.fillStyle = 'rgba(235,240,255,.55)'; g.fillRect(0, 210, 1024, 12);
+  g.filter = 'blur(3px)';
+  g.fillStyle = 'rgba(255,255,255,.95)'; g.fillRect(300, 128, 130, 26); g.fillRect(640, 132, 110, 24);
+  g.fillStyle = 'rgba(255,160,80,.9)'; g.fillRect(474, 150, 70, 22);
+  const tex = new THREE.CanvasTexture(c);
+  tex.mapping = THREE.EquirectangularReflectionMapping; tex.colorSpace = THREE.SRGBColorSpace;
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  scene.environment = pmrem.fromEquirectangular(tex).texture;
+  tex.dispose(); pmrem.dispose();
+})();
+
+const hemi = new THREE.HemisphereLight(0xdde6ff, 0x1b130d, 0.50); scene.add(hemi);
+const key = new THREE.DirectionalLight(0xfff2e4, 2.45); key.position.set(3.4, 7.0, 4.6);
+key.castShadow = true; key.shadow.mapSize.set(2048, 2048);
+Object.assign(key.shadow.camera, { left: -2.9, right: 2.9, top: 2.6, bottom: -2.6, near: 1, far: 22 });
+key.shadow.bias = -0.0006; key.shadow.normalBias = 0.035; key.shadow.radius = 5; scene.add(key);
+const fill = new THREE.DirectionalLight(0xc9dcff, 0.80); fill.position.set(-5.5, 3.0, 2.0); scene.add(fill);
+const rimO = new THREE.DirectionalLight(0xff7a1a, 2.30); rimO.position.set(-3.2, 2.4, -4.8); scene.add(rimO);
+const rimW = new THREE.DirectionalLight(0xffffff, 1.20); rimW.position.set(3.6, 1.6, -4.4); scene.add(rimW);
+const rimB = new THREE.DirectionalLight(0x2e9bff, 0.0); rimB.position.set(-4.6, 0.8, -2.6); scene.add(rimB);
+
+const FLOOR_Y = -0.9;
+const floor = new THREE.Mesh(new THREE.CircleGeometry(26, 72),
+  new THREE.MeshStandardMaterial({ color: 0x060608, roughness: 0.94, metalness: 0, envMapIntensity: 0.06 }));
+floor.rotation.x = -Math.PI / 2; floor.position.y = FLOOR_Y; floor.receiveShadow = true; scene.add(floor);
+const glowPool = (function () {
+  const c = document.createElement('canvas'); c.width = c.height = 256; const g = c.getContext('2d');
+  const rg = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+  rg.addColorStop(0, 'rgba(255,125,30,.22)'); rg.addColorStop(.30, 'rgba(255,105,20,.085)'); rg.addColorStop(.62, 'rgba(255,105,20,.022)'); rg.addColorStop(1, 'rgba(255,105,20,0)');
+  g.fillStyle = rg; g.fillRect(0, 0, 256, 256);
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(14, 10.5),
+    new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+  m.rotation.x = -Math.PI / 2; m.position.set(0, FLOOR_Y + 0.004, 0.1); scene.add(m); return m;
+})();
+
+/* ================= models ================= */
+const loader = new GLTFLoader();
+const loadGLB = u => new Promise((res, rej) => loader.load(u, res, undefined, rej));
+const Q = new URLSearchParams(location.search);
+const bootEl = document.getElementById('boot');
+let subject = null;            // root group; real films switch visibility/placement per shot
+
+function tuneMaps(mm) {
+  for (const k of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap', 'aoMap']) {
+    const t = mm[k]; if (t && t.isTexture) { t.anisotropy = MAX_ANISO; t.needsUpdate = true; }
+  }
+}
+function normalizeCentered(gltf, envInt) {
+  const m = gltf.scene;
+  const box = new THREE.Box3().setFromObject(m);
+  const size = box.getSize(new THREE.Vector3()), center = box.getCenter(new THREE.Vector3());
+  const s = 4 / Math.max(size.x, size.y, size.z);
+  m.position.copy(center).multiplyScalar(-s); m.scale.setScalar(s); m.updateMatrixWorld(true);
+  m.traverse(o => {
+    if (!o.isMesh) return;
+    o.castShadow = true; o.receiveShadow = false;
+    (Array.isArray(o.material) ? o.material : [o.material]).forEach(mm => {
+      if (mm) { mm.envMapIntensity = envInt; tuneMaps(mm); mm.needsUpdate = true; }
+    });
+  });
+  const wrap = new THREE.Group(); wrap.add(m); return wrap;
+}
+function placeholder() {
+  // Smoke-test stand-in: a floor-standing metal block with a glowing orange ring.
+  const wrap = new THREE.Group();
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.95, 1.1, 20, 14, 14),
+    new THREE.MeshStandardMaterial({ color: 0x8c95a6, metalness: 0.55, roughness: 0.28, envMapIntensity: 1.1 }));
+  mesh.castShadow = true; mesh.receiveShadow = false; mesh.position.y = 0.475; wrap.add(mesh);
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.5, 0.05, 24, 96),
+    new THREE.MeshStandardMaterial({ color: 0xff7a1a, metalness: 0.3, roughness: 0.35, emissive: 0xff5a00, emissiveIntensity: 0.9, envMapIntensity: 1.0 }));
+  ring.position.set(0, 0.99, 0); ring.rotation.x = Math.PI / 2; ring.castShadow = true; wrap.add(ring);
+  wrap.position.y = FLOOR_Y; return wrap;
+}
+async function boot() {
+  try {
+    const keys = Object.keys(FILES).filter(k => !Q.get('only') || Q.get('only').split(',').includes(k));
+    let wrap;
+    if (keys.length) {
+      const entries = await Promise.all(keys.map(async k => [k, await loadGLB(FILES[k])]));
+      wrap = normalizeCentered(entries[0][1], 1.05);
+      const b2 = new THREE.Box3().setFromObject(wrap);
+      wrap.position.y += (FLOOR_Y - b2.min.y);       // seat on floor when the model is a floor object
+    } else {
+      wrap = placeholder();
+    }
+    subject = wrap; scene.add(wrap);
+    bootEl.classList.add('hide');
+    window.__ready = true; document.title = 'READY';
+  } catch (e) {
+    window.__error = String(e); document.title = 'ERROR'; console.error(e);
+  }
+}
+
+/* ================= camera ================= */
+const shotCount = CUTS.length - 1;
+const camFns = Array.from({ length: shotCount }, (_, i) =>
+  (CAM && CAM[i]) ? CAM[i] : (lt, D) => ({ ...CAM_DEFAULT, az: CAM_DEFAULT.az + 6 * ease.inout(clamp(lt / D)), dist: CAM_DEFAULT.dist + 0.35 * ease.out(clamp(lt / D)) }));
+
+function applyCamera(s, lt, D) {
+  const p = camFns[s](lt, D);
+  if (p.ortho) { cam.active = camOrtho; return; }
+  const phi = (p.az || 0) * Math.PI / 180, th = (p.el || 0) * Math.PI / 180;
+  camPersp.fov = p.fov || 30;
+  camPersp.position.set(p.tx + p.dist * Math.cos(th) * Math.sin(phi), p.ty + p.dist * Math.sin(th), p.tz + p.dist * Math.cos(th) * Math.cos(phi));
+  camPersp.lookAt(p.tx, p.ty, p.tz); camPersp.updateMatrixWorld(true);
+  camPersp.setViewOffset(W, H, 0, -(p.shift || 0), W, H);   // positive shift pushes the render up (space for titles)
+  camPersp.updateProjectionMatrix(); cam.active = camPersp;
+}
+
+/* ================= DOM: shots, anims, subtitles ================= */
+const shots = [...document.querySelectorAll('.shot')];
+const flashEl = document.getElementById('flash'), grainEl = document.getElementById('grain');
+const fadeEl = document.getElementById('fade'), shadeEl = document.getElementById('shade');
+const subsWrap = document.getElementById('subs');
+const SHADE = Array.from({ length: shotCount }, () => 0.85);   // per-shot top shade opacity (e.g. 0.04 for a bright stage shot)
+
+const subEls = (TL.lines || []).map((L) => {
+  const d = document.createElement('div'); d.className = 'subline';
+  (L.rows || [[[L.text, false]]]).forEach((row, ri) => {
+    const r = document.createElement('div'); r.className = 'subrow';
+    const span = document.createElement('span'); span.className = 'subbg';
+    if (L.fontSize && ri === 1) { span.style.fontSize = L.fontSize + 'px'; span.style.padding = '8px 22px 10px'; }
+    row.forEach(([txt, hl]) => { const sp = document.createElement('span'); if (hl) sp.className = 'hl'; sp.textContent = txt; span.appendChild(sp); });
+    r.appendChild(span); d.appendChild(r);
+  });
+  subsWrap.appendChild(d); return d;
+});
+
+function applyAnims(t, s) {
+  document.querySelectorAll('.shot.active [data-in]').forEach(el => {
+    const a = parseFloat(el.dataset.in), dur = parseFloat(el.dataset.dur || '0.5');
+    if (t < a) { el.style.opacity = '0'; el.style.visibility = 'hidden'; return; }
+    const p = clamp((t - a) / dur), e = ease[el.dataset.ease || 'out'](p);
+    const dy = parseFloat(el.dataset.dy || '0'), dx = parseFloat(el.dataset.dx || '0'), sc0 = parseFloat(el.dataset.sc || '1');
+    let op = clamp(p * 2.6), ty = (1 - e) * dy, tx = (1 - e) * dx, sc = 1 + (sc0 - 1) * (1 - e);
+    if (el.dataset.out !== undefined && t > parseFloat(el.dataset.out)) { const q = clamp((t - parseFloat(el.dataset.out)) / 0.13); op *= (1 - q); ty -= q * 30; }
+    el.style.visibility = 'visible'; el.style.opacity = op.toFixed(3);
+    el.style.transform = `translate(${tx.toFixed(2)}px,${ty.toFixed(2)}px) scale(${sc.toFixed(4)})`;
+  });
+}
+
+/* ================= per-frame render (pure function of t) ================= */
+let shotIdx = -1;
+function renderAt(t, frame) {
+  t = clamp(t, 0, TOTAL - 1e-4);
+  let s = 0; while (s < shotCount - 1 && t >= CUTS[s + 1]) s++;
+  if (s !== shotIdx) {
+    shotIdx = s; shots.forEach((el, i) => el.classList.toggle('active', i === s));
+    scene.fog = s === 0 ? FOG_MAIN : null;       // fog only where the big model lives
+  }
+  const lt = t - CUTS[s], D = CUTS[s + 1] - CUTS[s];
+  applyCamera(s, lt, D);
+
+  // cut flash + exposure punch (0.07 s gaussian around every cut)
+  let fl = 0;
+  for (let i = 1; i < shotCount; i++) { const d = (t - CUTS[i]) / 0.07; fl = Math.max(fl, Math.exp(-d * d)); }
+  renderer.toneMappingExposure = 1.06 + 0.17 * fl;
+  flashEl.style.opacity = (0.11 * fl).toFixed(3);
+  renderer.render(scene, cam.active);
+
+  applyAnims(t, s);
+
+  // subtitles: visible in [vs - 0.14, ve + 0.24]
+  (TL.lines || []).forEach((L, i) => {
+    const el = subEls[i], a = (L.vs ?? 0) - 0.14, b = (L.ve ?? 0) + 0.24;
+    if (!el) return;
+    if (t < a || t > b) { el.style.opacity = '0'; el.style.visibility = 'hidden'; return; }
+    const pin = ramp(t, a, 0.16, 'out'), pout = clamp((t - ((L.ve ?? 0) + 0.08)) / 0.15);
+    el.style.visibility = 'visible';
+    el.style.opacity = (Math.min(1, pin * 1.6) * (1 - pout)).toFixed(3);
+    el.style.transform = `translateY(${((1 - pin) * 20).toFixed(2)}px)`;
+  });
+
+  // top shade (blend across cuts)
+  let sh = SHADE[0];
+  for (let i = 1; i < shotCount; i++) sh = mix(sh, SHADE[i], ease.inout(clamp((t - (CUTS[i] - 0.04)) / 0.18)));
+  shadeEl.style.opacity = sh.toFixed(3);
+
+  // grain shimmer + opening fade-in
+  grainEl.style.backgroundPosition = `${(frame * 37) % 256}px ${(frame * 71) % 256}px`;
+  fadeEl.style.opacity = (1 - clamp(t / 0.30)).toFixed(3);
+}
+
+window.__renderFrame = async (i) => {
+  renderAt(i / FPS, i);
+  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+  return true;
+};
+window.__total = TOTAL;
+
+/* ================= go ================= */
+await boot();
+if (window.__ready) {
+  try {
+    await document.fonts.ready;
+    await Promise.allSettled([document.fonts.load('900 100px NotoSC', '规则'), document.fonts.load('italic 900 100px Barlow', '0123456789')]);
+  } catch (e) { /* fonts optional */ }
+  const dbgT = Q.has('t') ? parseFloat(Q.get('t')) : Math.min(0.8, TOTAL * 0.4);
+  renderAt(dbgT, Math.round(dbgT * FPS));
+  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+  renderAt(dbgT, Math.round(dbgT * FPS));
+  window.__ready = true; document.title = 'READY';
+}
+</script>
+</body>
+</html>
